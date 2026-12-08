@@ -343,6 +343,16 @@ def _delete_schedule(client, schedule_id):
         "DELETE", "connectapi", f"/workout-service/schedule/{schedule_id}", api=True)
 
 
+def unschedule(client, workout_id, date_iso):
+    """Remove this one workout from this one date (the library copy stays)."""
+    if not workout_id or not date_iso:
+        return
+    for wid, sid in _workouts_on_date(client, _months_for_dates([date_iso]), date_iso):
+        if str(wid) == str(workout_id) and sid is not None:
+            _delete_schedule(client, sid)
+            print(f"  unscheduled wid {wid} from {date_iso}")
+
+
 def dedupe_calendar(client, months):
     """Keep exactly ONE scheduled copy per (date, workout); delete the extras.
     A duplicate is by definition the SAME workoutId on the SAME date, so this
@@ -360,7 +370,8 @@ def dedupe_calendar(client, months):
     return removed
 
 
-def push_workout(client, spec, date_iso=None, exact_only=False, replace_existing=False):
+def push_workout(client, spec, date_iso=None, exact_only=False, replace_existing=False,
+                 force_new=False):
     """Ensure the workout exists in Garmin (create once), then — if a date is
     given — schedule THAT workout onto the calendar. Re-runnable without
     creating duplicates: an existing workout is reused and just (re)scheduled.
@@ -371,7 +382,8 @@ def push_workout(client, spec, date_iso=None, exact_only=False, replace_existing
     date_iso, remove it before scheduling this one. Use for the coach-plan
     flow, where each date should hold exactly the one workout Spark planned
     for it — never a stale/unrelated workout left over from a bad match."""
-    wid = find_workout_id(client, spec["name"], exact_only=exact_only)
+    # force_new: never reuse by name - a same-named workout may hold old steps
+    wid = None if force_new else find_workout_id(client, spec["name"], exact_only=exact_only)
     if wid:
         print(f"· exists: {spec['name']} (id {wid})")
     else:
@@ -441,7 +453,7 @@ def read_actionable(sb, user_id):
     not yet scheduled (uploaded). 'scheduled' rows are done."""
     return (sb.table("planned_workouts").select("*")
             .eq("user_id", user_id)
-            .in_("status", ["pending", "uploaded"])
+            .in_("status", ["pending", "uploaded", "cancelled"])
             .order("scheduled_date").execute().data)
 
 
@@ -458,7 +470,18 @@ def sync_planned_to_garmin(client, sb, user_id):
         if r["status"] == "uploaded" and not date:
             continue
         try:
-            wid = push_workout(client, r["spec"], date, exact_only=True, replace_existing=True)
+            if r["status"] == "cancelled":
+                unschedule(client, r.get("garmin_workout_id"), date)
+                _mark(sb, r["id"], status="removed", error_message=None)
+                continue
+            if r["status"] == "uploaded" and r.get("garmin_workout_id"):
+                wid = r["garmin_workout_id"]
+                schedule_workout(client, wid, date)
+            else:
+                wid = push_workout(client, r["spec"], date, exact_only=True,
+                                   replace_existing=True, force_new=True)
+            if not wid:
+                raise RuntimeError("Garmin did not return a workout id")
             _mark(sb, r["id"],
                   status="scheduled" if date else "uploaded",   # date => on the calendar
                   garmin_workout_id=str(wid) if wid else r.get("garmin_workout_id"),
@@ -466,7 +489,9 @@ def sync_planned_to_garmin(client, sb, user_id):
                   uploaded_at=datetime.now(timezone.utc).isoformat())
         except Exception as e:                       # keep going on the rest
             print(f"  ! error on {r.get('name')}: {e}")
-            _mark(sb, r["id"], status="error", error_message=str(e))
+            # keep 'cancelled' so the removal is retried on the next run
+            status = "cancelled" if r["status"] == "cancelled" else "error"
+            _mark(sb, r["id"], status=status, error_message=str(e))
 
 
 # ==========================================================================

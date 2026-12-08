@@ -101,6 +101,9 @@ def _event_date(event):
     return d or None
 
 
+_calendar_had_events = False
+
+
 def fetch_calendar_workouts():
     now = datetime.now(timezone.utc)
     time_min = now.isoformat()
@@ -130,7 +133,10 @@ def fetch_calendar_workouts():
         if not d:
             continue
         name = spec.get("name") or ev.get("summary") or "אימון"
-        workouts.append((d, name, spec))
+        workouts.append((d, name, spec, ev.get("id")))
+    # a calendar with no events at all looks like a bad read - never cancel on it
+    global _calendar_had_events
+    _calendar_had_events = bool(events)
     return workouts
 
 
@@ -208,46 +214,67 @@ def sync_post_run_feedback(feedback):
 
 
 def sync_to_supabase(workouts):
-    inserted, updated, skipped = 0, 0, 0
-    for scheduled_date, name, spec in workouts:
+    inserted, updated, unchanged = 0, 0, 0
+    # one workout per date; if the calendar holds two, the later one wins
+    by_date = {d: (name, spec, event_id) for d, name, spec, event_id in workouts}
+    for scheduled_date, (name, spec, event_id) in by_date.items():
         existing = (
             sb.table("planned_workouts")
-            .select("id, status")
+            .select("id, status, name, spec")
             .eq("user_id", USER_ID)
             .eq("scheduled_date", scheduled_date)
             .execute()
             .data
         )
+        fields = {"name": name, "spec": spec, "calendar_event_id": event_id,
+                  "status": "pending", "error_message": None}
 
         if not existing:
-            sb.table("planned_workouts").insert({
-                "user_id": USER_ID,
-                "name": name,
-                "scheduled_date": scheduled_date,
-                "spec": spec,
-                "status": "pending",
-            }).execute()
+            sb.table("planned_workouts").insert(
+                {"user_id": USER_ID, "scheduled_date": scheduled_date, **fields}).execute()
             inserted += 1
             print(f"  + inserted: {scheduled_date} - {name}")
             continue
 
         row = existing[0]
-        if row["status"] in ("scheduled", "uploaded"):
-            # Already pushed to Garmin for this date - don't touch it.
-            skipped += 1
+        if (row["status"] in ("scheduled", "uploaded")
+                and row["name"] == name and row["spec"] == spec):
+            sb.table("planned_workouts").update(
+                {"calendar_event_id": event_id}).eq("id", row["id"]).execute()
+            unchanged += 1
             continue
 
-        sb.table("planned_workouts").update({
-            "name": name,
-            "spec": spec,
-            "status": "pending",
-            "error_message": None,
-        }).eq("id", row["id"]).execute()
+        sb.table("planned_workouts").update(fields).eq("id", row["id"]).execute()
         updated += 1
         print(f"  ~ updated:   {scheduled_date} - {name}")
 
     print(f"calendar -> planned_workouts: {inserted} inserted, {updated} updated, "
-          f"{skipped} already on Garmin (left alone).")
+          f"{unchanged} unchanged.")
+
+
+def cancel_removed(workouts):
+    """Mark future calendar-born rows whose date no longer has a workout event
+    (deleted or moved). Rows without calendar_event_id are never touched."""
+    if not _calendar_had_events:
+        print("calendar returned no events - not cancelling anything.")
+        return
+    today = datetime.now(timezone.utc).date()
+    dates = {w[0] for w in workouts}
+    rows = (
+        sb.table("planned_workouts")
+        .select("id, scheduled_date, name, calendar_event_id")
+        .eq("user_id", USER_ID)
+        .gt("scheduled_date", today.isoformat())
+        .lt("scheduled_date", (today + timedelta(days=LOOKAHEAD_DAYS)).isoformat())
+        .in_("status", ["pending", "uploaded", "scheduled", "error"])
+        .execute()
+        .data
+    )
+    for row in rows:
+        if row.get("calendar_event_id") and row["scheduled_date"] not in dates:
+            sb.table("planned_workouts").update(
+                {"status": "cancelled"}).eq("id", row["id"]).execute()
+            print(f"  - cancelled: {row['scheduled_date']} - {row['name']}")
 
 
 def main():
@@ -255,6 +282,7 @@ def main():
     print(f"Found {len(workouts)} calendar events with an embedded Garmin spec "
           f"in the next {LOOKAHEAD_DAYS} days.")
     sync_to_supabase(workouts)
+    cancel_removed(workouts)
 
     feedback = fetch_post_run_feedback()
     print(f"Found {len(feedback)} calendar events with an embedded post-run "

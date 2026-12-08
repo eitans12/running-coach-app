@@ -104,6 +104,22 @@ def sync_activities(client: Garmin):
 # --------------------------------------------------------------------------
 # daily wellness -> coach_logs
 # --------------------------------------------------------------------------
+def _wake_value(day_bb, wake_ms):
+    """Body Battery at the end of sleep, read from the day's timeline."""
+    if not day_bb or not wake_ms:
+        return None
+    index = {d.get("bodyBatteryValueDescriptorKey"): d.get("bodyBatteryValueDescriptorIndex")
+             for d in day_bb.get("bodyBatteryValueDescriptorDTOList") or []}
+    value = None
+    for sample in day_bb.get("bodyBatteryValuesArray") or []:
+        i = index.get("bodyBatteryLevel", 1 if len(sample) == 2 else 2)
+        if sample[0] > wake_ms:
+            break
+        if i < len(sample) and isinstance(sample[i], (int, float)):
+            value = int(sample[i])
+    return value
+
+
 def sync_daily_metrics(client: Garmin):
     """One coach_logs row per DAY with the recovery metrics Garmin exposes.
 
@@ -113,6 +129,13 @@ def sync_daily_metrics(client: Garmin):
     idempotent: the same day is updated, never duplicated.
     """
     upserted = 0
+    try:   # one request for the whole range
+        start = (date.today() - timedelta(days=SYNC_DAYS - 1)).isoformat()
+        timelines = {x.get("date"): x for x in
+                     client.get_body_battery(start, date.today().isoformat()) or []}
+    except Exception as e:
+        print(f"body battery timeline unavailable: {e}")
+        timelines = {}
     for i in range(SYNC_DAYS):
         d = (date.today() - timedelta(days=i)).isoformat()
 
@@ -122,14 +145,17 @@ def sync_daily_metrics(client: Garmin):
         except Exception:
             hrv = None
         try:
-            sleep = ((client.get_sleep_data(d) or {})
-                     .get("dailySleepDTO", {}) or {}).get("sleepScores", {}) \
-                     .get("overall", {}).get("value")
+            dto = (client.get_sleep_data(d) or {}).get("dailySleepDTO", {}) or {}
+            wake_ms = dto.get("sleepEndTimestampGMT")
+            sleep = (dto.get("sleepScores") or {}).get("overall", {}).get("value")
         except Exception:
-            sleep = None
+            sleep, wake_ms = None, None
 
         rhr = stats.get("restingHeartRate")
-        body_battery = stats.get("bodyBatteryMostRecentValue")
+        body_battery = _wake_value(timelines.get(d), wake_ms)
+        if body_battery is None:   # fallback: the day's peak
+            body_battery = stats.get("bodyBatteryHighestValue")
+        drained = stats.get("bodyBatteryDrainedValue")
 
         if not any([rhr, hrv, body_battery, sleep]):
             continue
@@ -141,6 +167,7 @@ def sync_daily_metrics(client: Garmin):
             "hrv": int(hrv) if hrv is not None else None,
             "body_battery": str(body_battery) if body_battery is not None else None,
             "sleep_score": str(sleep) if sleep is not None else None,
+            "body_battery_drained": drained,
         }, on_conflict="user_id,metric_date").execute()
         upserted += 1
     print(f"coach_logs: upserted {upserted} daily-metric rows (by metric_date).")
