@@ -64,6 +64,14 @@ Garmin  →  Supabase (מקור האמת)  →  Google Sheets (שכבת קריא
    שורות `pending` — ומשאיר בלי לגעת אימונים שכבר הועלו לגרמין (status scheduled/uploaded).
 
 ## הודעת ווטסאפ שבועית לרון (חד-פעמי)
+> **סטטוס: כבוי.** ב-13 בדצמבר 2026, לבקשת איתן, ה-workflow `weekly-whatsapp` הושבת (לא נמחק)
+> ב-GitHub (מצב `disabled_manually`). אין שליחה לרון.
+> - `push-workouts` ו-`running-coach-sync` נפרדים וממשיכים לרוץ כרגיל. גם `calendar_to_supabase.py`
+>   ממשיך לרוץ, כי `push-workouts` מריץ אותו כל יום.
+> - המשימה ב-cron-job.org שמפעילה את ה-workflow עדיין קיימת. הקריאות שלה ייכשלו עכשיו ולא יישלח כלום.
+>   אפשר להשהות אותה שם כדי לא לקבל התראות שגיאה.
+> - **להפעלה מחדש:** Actions → weekly-whatsapp → Enable workflow.
+
 מטרה: כל יום ראשון, אחרי שספארק בונה את תוכנית השבוע באוטומט (ראה משימה מתוזמנת ב-Gemini),
 `weekly_whatsapp_to_ron.py` שולח לרון הודעת WhatsApp עם התוכנית יום-יום וקילומטראז' משוער —
 בלי תזונה ובלי שום דבר ידני.
