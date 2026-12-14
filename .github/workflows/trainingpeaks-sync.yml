@@ -1,0 +1,50 @@
+# .github/workflows/trainingpeaks-sync.yml
+# Coach's TrainingPeaks plan -> Supabase (coach_planned_workouts) -> a separate
+# tab in the workouts Google Sheet that the Gemini coach reads.
+#
+# Read-only towards Garmin: it only reads the Garmin Connect calendar, where
+# TrainingPeaks auto-syncs the coach's next ~15 days of structured workouts.
+# It does not touch planned_workouts, Garmin, or the other workflows.
+# Re-running is safe (upsert by Garmin schedule id).
+
+name: trainingpeaks-sync
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Only print what was found, write nothing"
+        type: boolean
+        default: false
+  schedule:
+    # 05:15 and 17:15 UTC = 07:15 and 19:15 Israel (winter).
+    - cron: "15 5 * * *"
+    - cron: "15 17 * * *"
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: pip install -r requirements-sync.txt
+
+      - name: Write Google service-account credentials
+        run: printf '%s' "$GOOGLE_CREDENTIALS" > google_credentials.json
+        env:
+          GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
+
+      - name: TrainingPeaks (via Garmin calendar) -> Supabase -> Sheet
+        env:
+          GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
+          GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          APP_USER_ID: ${{ secrets.APP_USER_ID }}
+          DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
+        run: python trainingpeaks_to_supabase.py
