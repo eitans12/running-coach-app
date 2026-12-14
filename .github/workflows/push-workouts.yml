@@ -57,6 +57,15 @@ jobs:
         run: python calendar_to_supabase.py
 
       - name: Push planned + bank-sheet workouts to Garmin
+        # PAUSED 2026-12-14 at Eitan's request: Spark (Gemini) no longer plans
+        # his workouts; his human coach does, in TrainingPeaks, which syncs to
+        # Garmin by itself. This step also deleted any other workout on a date
+        # Spark planned for, which would remove the coach's workout.
+        # The Calendar step above still runs, so post-run feedback (RPE/shoes)
+        # keeps reaching run_history. To resume pushing, delete the `if` line.
+        # Note: Spark plans read from Calendar while paused stay 'pending' in
+        # planned_workouts and would all be pushed on resume.
+        if: ${{ false }}
         env:
           GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
           GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
