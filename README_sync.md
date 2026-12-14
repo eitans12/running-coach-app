@@ -16,6 +16,8 @@ Garmin  →  Supabase (מקור האמת)  →  Google Sheets (שכבת קריא
 | `calendar_to_supabase.py` | שורש הריפו | קורא מ-Google Calendar את התוכניות שספארק תכנן, ומכניס אותן ל-`planned_workouts` (status='pending') כדי ש-`push-workouts.yml` יעלה אותן לגרמין אוטומטית — בלי SQL ידני |
 | `weekly_whatsapp_to_ron.py` | שורש הריפו | כל יום ראשון: קורא את תוכנית השבוע מ-`planned_workouts` ושולח לרון הודעת WhatsApp עם התוכנית יום-יום + קילומטראז' משוער |
 | `weekly-whatsapp.yml` | `.github/workflows/weekly-whatsapp.yml` | מריץ את `calendar_to_supabase.py` ואז את `weekly_whatsapp_to_ron.py` כל יום ראשון |
+| `trainingpeaks_to_supabase.py` | שורש הריפו | קורא (קריאה בלבד) את לוח השנה של Garmin Connect, שומר את האימונים ש-TrainingPeaks סנכרן לשם (תוכנית המאמן) בטבלה `coach_planned_workouts`, ומשקף אותם ללשונית "תוכנית המאמן (TrainingPeaks)" בגיליון האימונים |
+| `trainingpeaks-sync.yml` | `.github/workflows/trainingpeaks-sync.yml` | מריץ את `trainingpeaks_to_supabase.py` פעמיים ביום (07:15 ו-19:15), וגם ידנית עם אפשרות dry_run |
 
 ## סודות שצריך להזין ב-GitHub
 `Settings → Secrets and variables → Actions → New repository secret`. הזן **אתה** — אני לא נוגע בסודות.
@@ -90,6 +92,14 @@ Garmin  →  Supabase (מקור האמת)  →  Google Sheets (שכבת קריא
    (אחרי שמרענן אותה מה-Calendar) ושולח לרון.
 6. אם אין בכלל שורות מתוכננות לשבוע הזה (ספארק עוד לא תכנן / הסנכרון מהיומן עוד לא קלט) —
    הסקריפט פשוט לא שולח כלום, כדי לא לשלוח הודעה ריקה או שגויה. בדוק ב-Actions שהריצה הצליחה.
+
+## תוכנית המאמן מ-TrainingPeaks (נוסף 14 בדצמבר 2026)
+- המאמן בונה אימונים ב-TrainingPeaks, ו-TrainingPeaks מסנכרן אוטומטית את 15 הימים הקרובים של אימונים מובנים ללוח של Garmin Connect.
+- `trainingpeaks_to_supabase.py` מזהה אותם לפי `workoutProvider = TrainingPeaks` בפרטי האימון בגרמין. הוא לא יוצר, לא מזיז ולא מוחק כלום בגרמין, ולא נוגע ב-`planned_workouts` של ספארק.
+- אימון שהמאמן מחק או הזיז מסומן ב-`removed_at` (לא נמחק), כדי לשמור היסטוריה.
+- בגיליון נכתבת רק הלשונית "תוכנית המאמן (TrainingPeaks)". שאר הלשוניות לא נוגעות.
+- בלי חשבונות או שירותים חדשים: אותם סודות כמו ב-`push-workouts`.
+- **שים לב:** `garmin_workout_builder.py` (push-workouts) מוחק מהלוח בגרמין כל אימון אחר באותו תאריך שבו ספארק מתכנן אימון (`replace_existing=True`). אם ספארק ימשיך לתכנן, הוא עלול למחוק את אימון המאמן מאותו יום.
 
 ## הפעלה ובדיקה
 - ידני: לשונית **Actions → running-coach-sync → Run workflow**.
