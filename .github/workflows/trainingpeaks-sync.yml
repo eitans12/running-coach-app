@@ -5,7 +5,8 @@
 # Read-only towards Garmin: it only reads the Garmin Connect calendar, where
 # TrainingPeaks auto-syncs the coach's next ~15 days of structured workouts.
 # It does not touch planned_workouts, Garmin, or the other workflows.
-# Re-running is safe (upsert by Garmin schedule id).
+# It also keeps one Google Calendar event per upcoming coach workout at 18:30
+# (only events it tagged itself). Re-running is safe (upsert by Garmin schedule id).
 
 name: trainingpeaks-sync
 
@@ -39,12 +40,13 @@ jobs:
         env:
           GOOGLE_CREDENTIALS: ${{ secrets.GOOGLE_CREDENTIALS }}
 
-      - name: TrainingPeaks (via Garmin calendar) -> Supabase -> Sheet
+      - name: TrainingPeaks (via Garmin calendar) -> Supabase -> Sheet -> Calendar
         env:
           GARMIN_EMAIL: ${{ secrets.GARMIN_EMAIL }}
           GARMIN_PASSWORD: ${{ secrets.GARMIN_PASSWORD }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           APP_USER_ID: ${{ secrets.APP_USER_ID }}
+          CALENDAR_ID: ${{ secrets.CALENDAR_ID }}
           DRY_RUN: ${{ inputs.dry_run && '1' || '' }}
         run: python trainingpeaks_to_supabase.py

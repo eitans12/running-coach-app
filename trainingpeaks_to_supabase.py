@@ -9,7 +9,10 @@ anything in Garmin), keeps the workouts that came from TrainingPeaks, and:
   1. upserts them into Supabase `coach_planned_workouts` (source of truth),
   2. mirrors them into a separate tab of the workouts Google Sheet that the
      Gemini coach (Spark) already reads, so Spark can learn the coach's method
-     and compare it with what was actually run.
+     and compare it with what was actually run,
+  3. keeps one Google Calendar event per upcoming coach workout at 18:30
+     Israel time (created, updated, or removed as the coach changes the plan;
+     only events carrying this script's private tag are ever touched).
 
 It is separate from Spark's own plan (`planned_workouts`), so nothing here is
 ever pushed back into Garmin by garmin_workout_builder.py.
@@ -20,6 +23,7 @@ service key and the Google service account the other workflows already use.
 Env:   GARMIN_EMAIL, GARMIN_PASSWORD, SUPABASE_URL, SUPABASE_SERVICE_ROLE_KEY,
        APP_USER_ID
        TP_LOOKBACK_DAYS (default 21), TP_LOOKAHEAD_DAYS (default 21)
+       CALENDAR_ID (default "primary"), TP_EVENT_TIME (default "18:30")
        DRY_RUN=1 -> only print what was found (raw fields too), write nothing.
 File:  google_credentials.json (optional; without it the sheet step is skipped)
 """
@@ -220,6 +224,120 @@ def write_sheet(rows):
 
 
 # --------------------------------------------------------------------------
+# Google Calendar: one event per coach workout, at 18:30 Israel time
+# --------------------------------------------------------------------------
+CALENDAR_ID = os.environ.get("CALENDAR_ID") or "primary"
+TZ = "Asia/Jerusalem"
+EVENT_TIME = os.environ.get("TP_EVENT_TIME", "18:30")
+TAG = "tp_sync"                                    # private extended property
+
+
+def _event_body(r, keep_extra=""):
+    lines = []
+    if r.get("planned_distance_km"):
+        lines.append(f"מרחק מתוכנן: {r['planned_distance_km']} ק\"מ")
+    if r.get("planned_duration_sec"):
+        lines.append(f"משך מתוכנן: {round(r['planned_duration_sec'] / 60)} דק'")
+    if r.get("steps_summary"):
+        lines += ["", "מבנה האימון:", r["steps_summary"]]
+    if r.get("description"):
+        lines += ["", "הערות המאמן:", r["description"]]
+    lines += ["", "נוסף אוטומטית מתוכנית המאמן ב-TrainingPeaks. "
+                  "שינוי של המאמן יעדכן או יסיר את האירוע."]
+    desc = "\n".join(lines)
+    if keep_extra:
+        desc += "\n\n" + keep_extra
+    return desc
+
+
+def _post_run_block(desc):
+    """Keep any athlete feedback block Spark wrote into the event."""
+    import re
+    m = re.search(r"###POST_RUN###.*?###END_POST_RUN###", desc or "", re.S)
+    return m.group(0) if m else ""
+
+
+def _times(day, start_hhmm, minutes):
+    from zoneinfo import ZoneInfo
+    h, m = (int(x) for x in start_hhmm.split(":"))
+    st = datetime.combine(date.fromisoformat(day), datetime.min.time()).replace(
+        hour=h, minute=m, tzinfo=ZoneInfo(TZ))
+    en = st + timedelta(minutes=minutes)
+    return ({"dateTime": st.isoformat(), "timeZone": TZ},
+            {"dateTime": en.isoformat(), "timeZone": TZ})
+
+
+def write_calendar(rows):
+    """Create/update/remove events this script owns. It never touches an event
+    without its own private tag, and never touches past days."""
+    if not os.path.exists("google_credentials.json"):
+        print("calendar step skipped (no google_credentials.json).")
+        return
+    from zoneinfo import ZoneInfo
+    from google.oauth2.service_account import Credentials
+    from googleapiclient.discovery import build
+    creds = Credentials.from_service_account_file(
+        "google_credentials.json", scopes=["https://www.googleapis.com/auth/calendar.events"])
+    cal = build("calendar", "v3", credentials=creds, cache_discovery=False)
+
+    today = datetime.now(ZoneInfo(TZ)).date().isoformat()
+    wanted = {r["garmin_schedule_id"]: r for r in rows if r["workout_date"] >= today}
+
+    existing, token = {}, None
+    while True:
+        resp = cal.events().list(
+            calendarId=CALENDAR_ID, privateExtendedProperty=f"{TAG}=1",
+            timeMin=_times(today, "00:00", 0)[0]["dateTime"], singleEvents=True,
+            showDeleted=False, pageToken=token).execute()
+        for ev in resp.get("items", []):
+            sid = ((ev.get("extendedProperties") or {}).get("private") or {}).get("tp_schedule_id")
+            if sid:
+                existing.setdefault(sid, []).append(ev)
+        token = resp.get("nextPageToken")
+        if not token:
+            break
+
+    created = updated = removed = 0
+    for sid, r in wanted.items():
+        minutes = round((r.get("planned_duration_sec") or 3600) / 60)
+        evs = existing.pop(sid, [])
+        for dup in evs[1:]:                          # never keep duplicates
+            cal.events().delete(calendarId=CALENDAR_ID, eventId=dup["id"]).execute()
+            removed += 1
+        ev = evs[0] if evs else None
+        hhmm = EVENT_TIME
+        if ev:                                       # keep a time he moved it to by hand
+            st = (ev.get("start") or {}).get("dateTime") or ""
+            if st[:10] == r["workout_date"]:
+                hhmm = st[11:16]
+        start, end = _times(r["workout_date"], hhmm, minutes)
+        body = {
+            "summary": f"🏃 {r.get('title') or 'אימון'}",
+            "description": _event_body(r, _post_run_block(ev.get("description") if ev else "")),
+            "start": start, "end": end,
+            "extendedProperties": {"private": {TAG: "1", "tp_schedule_id": sid}},
+        }
+        if ev:
+            changed = (ev.get("summary") != body["summary"]
+                       or (ev.get("description") or "") != body["description"]
+                       or (ev.get("start") or {}).get("dateTime", "")[:16] != start["dateTime"][:16]
+                       or (ev.get("end") or {}).get("dateTime", "")[:16] != end["dateTime"][:16])
+            if changed:
+                cal.events().patch(calendarId=CALENDAR_ID, eventId=ev["id"], body=body).execute()
+                updated += 1
+        else:
+            cal.events().insert(calendarId=CALENDAR_ID, body=body).execute()
+            created += 1
+
+    for sid, evs in existing.items():               # coach removed/moved it
+        for ev in evs:
+            cal.events().delete(calendarId=CALENDAR_ID, eventId=ev["id"]).execute()
+            removed += 1
+    print(f"calendar: {created} created, {updated} updated, {removed} removed "
+          f"(calendar '{CALENDAR_ID}', {EVENT_TIME} {TZ}).")
+
+
+# --------------------------------------------------------------------------
 def main():
     today = date.today()
     start, end = today - timedelta(days=LOOKBACK), today + timedelta(days=LOOKAHEAD)
@@ -267,6 +385,10 @@ def main():
         write_sheet(current)
     except Exception as e:                           # never fail the DB step over the sheet
         print(f"sheet step failed: {e}")
+    try:
+        write_calendar(current)
+    except Exception as e:                           # e.g. calendar not shared for writing yet
+        print(f"calendar step failed: {e}")
 
 
 if __name__ == "__main__":
